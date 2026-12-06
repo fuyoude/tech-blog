@@ -925,5 +925,3 @@ Destination/Mask   Nexthop         Flag  TimeStamp     Interface      TunnelID
  InLabel    : NULL                OriginAs : 0  
 ```
 
-### 10.5 跨 VPN 实例的静态路由
-
