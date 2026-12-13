@@ -455,6 +455,116 @@ Destination/Mask    Proto   Pre  Cost      Flags NextHop         Interface
 
 ### 5.数据层面
 
-严格按照普通 MPLS L3VPN 的逻辑地址族来划分，不应该单独定义一张叫作 VPNA BGP VPNv4 Routing Table 的路由表。VPNA 对应的是 BGP VPN 实例 IPv4 单播路由表，而设备的 BGP VPNv4 路由表则可以包含多个 VPN 的 VPNv4 路由。
+在完成上述控制层面的路由传递、公网标签及私网标签分配之后，接下来分析 CE1（AR1）使用 Loopback0 接口地址 **`10.1.1.1`** 访问 CE2（AR8）的 Loopback0 接口地址 **`10.1.8.8`** 时，整个业务报文的转发过程。由于 Option A 在两个 ASBR 之间采用 **`VRF-to-VRF`** 的互联方式，因此整个数据转发过程可以划分为三个部分：AS 234 内部的 MPLS 标签转发、AR4 与 AR5 之间的普通 IPv4 转发，以及 AS 567 内部的 MPLS 标签转发。
 
-但是，VPNA 自身的路由可以被转换为 VPNv4 路由，保存在设备的 VPNv4 路由表中。因此，可以查询与 VPNA 相关的 VPNv4 路由，但不能因此把它理解成一个独立的 VPNv4 地址族。
+首先，AR1 生成 ICMP 报文，源 IP 地址为 **`10.1.1.1`**，目的 IP 地址为 **`10.1.8.8`**。AR1 根据目的 IP 地址查询本地 FIB 表，匹配到通过 OSPF 学习到的 **`10.1.8.8/32`** 路由，其下一跳为 **`10.1.12.2`**。
+
+```java{.line-numbers}
+<AR1>display fib 10.1.8.8
+  Route Entry Count: 1
+Destination/Mask   Nexthop         Flag  TimeStamp     Interface      TunnelID
+10.1.8.8/32        10.1.12.2       DGHU  t[92]         GE0/0/0        0x0
+<AR1>display ip routing-table 10.1.8.8
+Route Flags: R - relay, D - download to fib
+------------------------------------------------------------------------------
+Routing Table : Public
+Summary Count : 1
+Destination/Mask    Proto   Pre  Cost      Flags NextHop         Interface
+       10.1.8.8/32  O_ASE   150  1           D   10.1.12.2       GigabitEthernet0/0/0
+```
+
+AR2 从 **`GE0/0/0`** 接口收到 AR1 发送的报文。由于该接口绑定了 VPN 实例 vpna，因此 AR2 根据报文的目的 IP 地址查询 vpna ip 路由表。在控制层面，AR2 已经通过 MP-iBGP 获得 AR4 分配的私网标签 1026，并根据 BGP Next Hop **`10.1.4.4`** 完成公网路由及隧道迭代，获得到达 AR4 所需的公网标签 1025。形成携带两层 MPLS 标签的报文。
+
+```java{.line-numbers}
+<AR2>display fib vpn-instance vpna 10.1.8.8
+  Route Entry Count: 1
+Destination/Mask   Nexthop         Flag  TimeStamp     Interface      TunnelID
+10.1.8.8/32        10.1.23.3       DGHU  t[101]        GE0/0/1        0x3
+<AR2>display tunnel-info tunnel-id 0x3
+Tunnel ID:                    0x3
+Tunnel Token:                 3
+Type:                         lsp
+Destination:                  10.1.4.4
+Out Slot:                     0
+Instance ID:                  0
+Out Interface:                GigabitEthernet0/0/1
+Out Label:                    1025
+Next Hop:                     10.1.23.3
+Lsp Index:                    6147
+<AR2>display bgp vpnv4 all routing-table 10.1.8.8
+ BGP local router ID : 10.1.2.2
+ Local AS number : 234
+
+ Total routes of Route Distinguisher(234:4): 1
+ BGP routing table entry information of 10.1.8.8/32:
+ Label information (Received/Applied): 1026/NULL
+ From: 10.1.4.4 (10.1.4.4)
+ Route Duration: 00h05m15s  
+ Relay IP Nexthop: 10.1.23.3
+ Relay IP Out-Interface: GigabitEthernet0/0/1
+ Relay Tunnel Out-Interface: GigabitEthernet0/0/1
+ Relay token: 0x3
+ Original nexthop: 10.1.4.4
+ Qos information : 0x0
+ Ext-Community:RT <234 : 234>
+ AS-path 567, origin incomplete, localpref 100, pref-val 0, valid, internal, best, select, pre 255, IGP cost 2
+ Not advertised to any peer yet
+```
+
+AR3 从 **`GE0/0/0`** 接口收到 AR2 发送的 MPLS 报文之后，根据报文最外层的公网标签 1025 查询本地 MPLS 标签转发表。由于该表项的出标签为隐式空标签 3，因此 AR3 直接执行 PHP 操作，将报文最外层的公网标签 1025 弹出，并保留内层的私网标签 1026。
+
+```java{.line-numbers}
+FEC                In/Out Label    In/Out IF
+10.1.4.4/32        1025/3          -/GE0/0/1
+```
+
+AR4 从 **`GE0/0/0`** 接口收到 AR3 发送的 MPLS 报文，此时报文仅携带一层私网标签 1026。AR4 弹出私网标签 1026，依据该标签关联的 VPN 转发信息，将恢复后的普通 IPv4 报文通过 **`GE0/0/1`** 接口转发给 AR5。
+
+AR5 从 **`GE0/0/0`** 接口收到 AR4 发送的普通 IPv4 报文之后，由于该接口绑定了 VPN 实例 vpna，因此 AR5 根据报文的目的 IP 地址查询本地 vpna FIB 表，匹配到 **`10.1.8.8/32`** 转发表项。在控制层面，AR5 已经通过 MP-iBGP 获得 AR7 分配的私网标签 1027，并根据 BGP Next Hop **`10.1.7.7`** 完成公网路由及隧道迭代，获得到达 AR7 所需的公网标签 1025。
+
+```java{.line-numbers}
+<AR5>display fib vpn-instance vpna 10.1.8.8
+  Route Entry Count: 1
+Destination/Mask   Nexthop         Flag  TimeStamp     Interface      TunnelID
+10.1.8.8/32        10.1.56.6       DGHU  t[78]         GE0/0/1        0x3
+<AR5>display tunnel-info tunnel-id 0x3
+Tunnel ID:                    0x3
+Tunnel Token:                 3
+Type:                         lsp
+Destination:                  10.1.7.7
+Out Slot:                     0
+Instance ID:                  0
+Out Interface:                GigabitEthernet0/0/1
+Out Label:                    1025
+Next Hop:                     10.1.56.6
+Lsp Index:                    6147
+<AR5>display bgp vpnv4 all routing-table 10.1.8.8
+ BGP local router ID : 10.1.5.5
+ Local AS number : 567
+
+ Total routes of Route Distinguisher(567:7): 1
+ BGP routing table entry information of 10.1.8.8/32:
+ Label information (Received/Applied): 1027/NULL
+ From: 10.1.7.7 (10.1.7.7)
+ Route Duration: 00h17m29s  
+ Relay IP Nexthop: 10.1.56.6
+ Relay IP Out-Interface: GigabitEthernet0/0/1
+ Relay Tunnel Out-Interface: GigabitEthernet0/0/1
+ Relay token: 0x3
+ Original nexthop: 10.1.7.7
+ Qos information : 0x0
+ Ext-Community:RT <567 : 567>, OSPF DOMAIN ID <0.0.0.20 : 0>, OSPF RT <0.0.0.0 : 1 : 0>, OSPF ROUTER ID <10.1.7.7 : 0>
+ AS-path Nil, origin incomplete, MED 2, localpref 100, pref-val 0, valid, internal, best, select, pre 255, IGP cost 2
+ Not advertised to any peer yet
+```
+
+AR6 从 **`GE0/0/0`** 接口收到 AR5 发送的 MPLS 报文之后，根据报文最外层的公网标签 1025 查询本地 MPLS 标签转发表。由于 AR6 对应的出标签为隐式空标签 3，因此 AR6 执行 PHP 操作，将报文最外层的公网标签 1025 弹出，并保留内层的私网标签 1027。
+
+```java{.line-numbers}
+FEC                In/Out Label    In/Out IF
+10.1.7.7/32        1025/3          -/GE0/0/1
+```
+
+AR7 从 **`GE0/0/0`** 接口收到 AR5 发送的 MPLS 报文，此时报文仅携带一层私网标签 1027。AR7 弹出私网标签 1027，依据该标签关联的 VPN 转发信息，将恢复后的普通 IPv4 报文通过 **`GE0/0/1`** 接口转发给 AR8。
+
+AR8 收到报文之后，发现目的 IP 地址 **`10.1.8.8`** 为本地 Loopback0 接口地址，因此将报文上送至本地协议栈进行处理，并生成 ICMP Echo Reply 报文。
