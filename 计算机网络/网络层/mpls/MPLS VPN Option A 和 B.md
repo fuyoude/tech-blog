@@ -568,3 +568,53 @@ FEC                In/Out Label    In/Out IF
 AR7 从 **`GE0/0/0`** 接口收到 AR5 发送的 MPLS 报文，此时报文仅携带一层私网标签 1027。AR7 弹出私网标签 1027，依据该标签关联的 VPN 转发信息，将恢复后的普通 IPv4 报文通过 **`GE0/0/1`** 接口转发给 AR8。
 
 AR8 收到报文之后，发现目的 IP 地址 **`10.1.8.8`** 为本地 Loopback0 接口地址，因此将报文上送至本地协议栈进行处理，并生成 ICMP Echo Reply 报文。
+
+## 二、Option B
+
+### 1.Option B 介绍
+
+OptionB 称为单跳 MP-eBGP 方案，也称为 eBGP 再分配方式，在这种方案中，**<font color="red">ASBR 不需要为每个 VPN 创建一个 VPN 实例，ASBR 和 AS 内的 PE 通过 iBGP 会话来学习各自的 VPNv4 路由，再通过 eBGP 会话将 VPNv4 路由发布给其他 AS 的 ASBR</font>**。在基本的 MPLS VPN 实现中，PE 只保存与本地 VPN 实例的 RT 值相匹配的 VPN 路由，通过对标签 VPNv4 路由进行特殊处理，使 ASBR 不对 VPNv4 路由进行 RT 值的匹配，从而不管本地是否存在与之匹配的 VPN 实例，都会将收到的所有 VPNv4 路由保存下来。
+
+在普通 MPLS VPN 组网中，华为 PE 设备默认会对收到的 VPNv4 路由进行 RT 过滤，即将 VPNv4 路由携带的 RT 与本地所有 VPN 实例的 Import RT 进行匹配。如果不存在能够匹配的 VPN 实例，则过滤该 VPNv4 路由，从而避免 PE 保存大量与本地 VPN 业务无关的路由。
+
+但是，在 Option B 组网中，由于 ASBR 不需要创建 VPN 实例（ASBR 没有连接 CE，所以没有必要创建 VPN 实例），因此本地不存在对应的 Import RT。如果仍然采用默认的 RT 过滤机制，那么 ASBR 收到的 VPNv4 路由将被过滤，无法继续通告给其他 BGP 邻居。**<font color="red">因此，需要在 ASBR 的 BGP VPNv4 地址族下配置 **`undo policy vpn-target`** 命令，取消基于本地 VPN 实例 Import RT 的过滤机制，这样 ASBR 会将所有收到的 VPNv4 路由保存下来</font>**。
+
+如下图所示，ASBR-1 和 ASBR-2 建立 MP-eBGP 邻居关系，从而互相交换各自的 VPNv4 路由，图中的 VPN-LSP 代表私网转发隧道，LSP 代表公网转发隧道。从转发角度来看，两个 ASBR 之间的 VPN 报文只带有一层标签，这层标签是由 ASBR 之间的 MP-eBGP 协议来分配的。
+
+<div align="center">
+    <img src="mpls_static/92.png" width="600"/>
+</div>
+
+#### 1.1 Option B 的路由发布
+
+下图显示了 OptionB 的路由发布过程，这里以 VPN1 的站点 VPN1-CE1 发布路由 **`161.10.1.0/24`** 给 VPN1-CE2 为例，图中的 100、200、300 指 VPNv4 路由所携带的私网标签。
+
+<div align="center">
+    <img src="mpls_static/93.png" width="650"/>
+</div>
+
+具体过程如：
+
+- VPN1-CE1 通过 BGP、OSPF 或 RIP 方式将路由发布给 AS100 内的 PE1。
+- AS100 内的 PE1 先通过 MP-iBGP 方式把 VPNv4 路由及私网标签（L1）发布给 AS100 的 ASBR-1。
+- 由于 MP-eBGP 在传递路由时，需要改变路由的下一跳，ASBR-1 向外发布时会为 VPNv4 路由信息分配新标签（L2）。
+- 由于 ASBR-2 向域内的 MP-iBGP 对等体发布路由时，将下一跳改为自己，所以要为 VPNv4 路由信息分配新标签（L3）。
+- **AS200 内的 PE3 将 VPNv4 路由发布进 VPN 实例中，然后通过 BGP、OSPF 或 RIP 路由的方式将 IPv4 路由发布给 VPN1-CE2**。
+
+由上面的过程可以看出，在两个 ASBR 之间也交换了私网标签，这个标签是由 MP-BGP 来产生和传递的，不需要配置 LDP 协议。
+
+#### 1.2 Option B 的数据交换过程
+
+在 OptionB 解决方案中，报文在 ASBR 之间的转发是携带标签的，ASBR 将报文转发至另一个 AS 的 ASBR 时，需要进行一次标签交换操作，如下图所示，图中 L1、L2、L3 是私网标签，Lx 和 Ly 分别是两个 AS 内的公网标签。
+
+<div align="center">
+    <img src="mpls_static/94.png" width="650"/>
+</div>
+
+如上图所示，这里以 VPN1-CE2 访问 VPN1-CE1 的 **`161.10.1.1`** 的主机为例，分析一下 OptionB 中报文的转发流程。
+
+- VPN1-CE2 将 IPv4 报文转发至 PE3。
+- PE3 在报文中压入私网标签（L3）和公网标签 Lx 后，转发给下一跳。
+- 报文到达 AS200 的 ASBR-2 时，只有私网标签（L3），ASBR-2 根据标签转发表将标签 L3 替换成 L2，并转发给 AS100 的 ASBR-1。
+- ASBR-1 将报文中的私网标签 L2 替换成 L1，并在报文外面再压入一层 AS100 的公网标签 Ly，转发至下一跳。
+- 报文到达 PE1 时只有一层私网标签 L1，移除私网标签并以 IP 转发的方式发布给 CE1。
