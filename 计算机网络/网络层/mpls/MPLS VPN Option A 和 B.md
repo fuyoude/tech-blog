@@ -618,3 +618,458 @@ OptionB 称为单跳 MP-eBGP 方案，也称为 eBGP 再分配方式，在这种
 - 报文到达 AS200 的 ASBR-2 时，只有私网标签（L3），ASBR-2 根据标签转发表将标签 L3 替换成 L2，并转发给 AS100 的 ASBR-1。
 - ASBR-1 将报文中的私网标签 L2 替换成 L1，并在报文外面再压入一层 AS100 的公网标签 Ly，转发至下一跳。
 - 报文到达 PE1 时只有一层私网标签 L1，移除私网标签并以 IP 转发的方式发布给 CE1。
+
+### 2.网络拓扑
+
+我们使用如下的网络拓扑图来演示 Option B 的配置和数据转发过程。相比 Option A，Option B 不再通过背靠背 VRF 的方式进行跨域互联，**<font color="red">而是由两个 ASBR 通过 MP-eBGP 直接交换携带 MPLS 标签的 VPNv4 路由</font>**。某企业的两个站点分别通过不同运营商的 MPLS VPN Backbone 接入网络，其中运营商 A 使用 AS 234，运营商 B 使用 AS 567。要求通过跨域 MPLS VPN Option B 实现两个站点之间的私网互通。
+
+<div align="center">
+    <img src="mpls_static/95.png" width="850"/>
+</div>
+
+- AS 234 和 AS 567 内部分别运行 OSPF 和 MPLS LDP，建立各自的公网 LSP。
+- AR2 和 AR7 创建 VPN 实例 vpna，与各自的 CE 运行 OSPF。
+- AR2 与 AR4、AR5 与 AR7 分别建立 MP-iBGP VPNv4 邻居关系。
+- AR4 与 AR5 建立 MP-eBGP VPNv4 邻居关系，实现 VPNv4 路由和 MPLS 标签的跨域传递。
+- AR4 与 AR5 不创建 VPN 实例，跨域互联接口只使能 MPLS，不使能 MPLS LDP。
+
+最终实现 AR1 的 **`10.1.1.1/32`** 与 AR8 的 **`10.1.8.8/32`** 双向通信。
+
+上述组网的逻辑拓扑图如下所示：
+
+<div align="center">
+    <img src="mpls_static/96.png" width="550"/>
+</div>
+
+### 3.网络配置
+
+AR4 的网络配置如下所示：
+
+```java{.line-numbers}
+#
+ sysname AR4
+#
+mpls lsr-id 10.1.4.4
+mpls
+#
+mpls ldp
+#
+interface GigabitEthernet0/0/0
+ ip address 10.1.34.4 255.255.255.0 
+ mpls
+ mpls ldp
+#
+interface GigabitEthernet0/0/1
+ ip address 10.1.45.4 255.255.255.0 
+ mpls
+#
+interface LoopBack0
+ ip address 10.1.4.4 255.255.255.255 
+#
+bgp 234
+ router-id 10.1.4.4
+ undo default ipv4-unicast
+ peer 10.1.2.2 as-number 234 
+ peer 10.1.2.2 connect-interface LoopBack0
+ peer 10.1.45.5 as-number 567 
+ #
+ ipv4-family unicast
+  undo synchronization
+  undo peer 10.1.2.2 enable
+  undo peer 10.1.45.5 enable
+ # 
+ ipv4-family vpnv4
+  undo policy vpn-target
+  peer 10.1.2.2 enable
+  peer 10.1.45.5 enable
+#
+ospf 1 router-id 10.1.4.4 
+ area 0.0.0.0 
+  network 10.1.4.4 0.0.0.0 
+  network 10.1.34.0 0.0.0.255 
+```
+
+AR5 的网络配置如下所示：
+
+```java{.line-numbers}
+#
+ sysname AR5
+#
+mpls lsr-id 10.1.5.5
+mpls
+#
+mpls ldp
+#
+interface GigabitEthernet0/0/0
+ ip address 10.1.45.5 255.255.255.0 
+ mpls
+#
+interface GigabitEthernet0/0/1
+ ip address 10.1.56.5 255.255.255.0 
+ mpls
+ mpls ldp
+#
+interface LoopBack0
+ ip address 10.1.5.5 255.255.255.255 
+#
+bgp 567
+ router-id 10.1.5.5
+ undo default ipv4-unicast
+ peer 10.1.7.7 as-number 567 
+ peer 10.1.7.7 connect-interface LoopBack0
+ peer 10.1.45.4 as-number 234 
+ #
+ ipv4-family unicast
+  undo synchronization
+  undo peer 10.1.7.7 enable
+  undo peer 10.1.45.4 enable
+ # 
+ ipv4-family vpnv4
+  undo policy vpn-target
+  peer 10.1.7.7 enable
+  peer 10.1.45.4 enable
+#
+ospf 1 router-id 10.1.5.5 
+ area 0.0.0.0 
+  network 10.1.5.5 0.0.0.0 
+  network 10.1.56.0 0.0.0.255 
+```
+
+#### 3.1 为什么不需要配置 vpn 实例
+
+首先，需要明确 MPLS VPN 中 3 个不同的路由处理操作：
+
+- 保存 VPNv4 路由：将收到的 VPNv4 路由保存在 BGP VPNv4 路由表中；
+- 导入 VPNv4 路由：根据路由携带的 RT 与本地 VPN 实例的 Import RT 进行匹配，将符合条件的路由导入对应 VPN 实例；
+- 通告 VPNv4 路由：通过 MP-BGP 将符合发布条件的 VPNv4 路由通告给其他邻居；
+
+因此设备即使没有创建 VPN 实例，也可以通过 MP-BGP 学习、保存和通告 VPNv4 路由。在 Option A 中，**<font color="red">ASBR 之间交换普通 IPv4 路由，因此需要创建 VPN 实例实现路由隔离与转发</font>**。Option B 中，ASBR 之间通过 MP-eBGP 直接交换携带 MPLS 标签的 VPNv4 路由，并通过 MPLS 标签交换完成数据转发，因此不需要创建 VPN 实例。
+
+<div align="center">
+    <h5><font color="red">Option A 的路由传递机制</font></h5>
+    <img src="./mpls_static/97.png" width="500px" alt="Option A">
+</div>
+<div align="center">
+    <h5><font color="red">Option B 的路由传递机制</font></h5>
+    <img src="./mpls_static//98.png" width="500px" alt="Option B">
+</div>
+
+由于华为设备默认开启 RT 接收过滤，而纯中转 ASBR 没有本地 VPN 实例及对应的 Import RT，因此需要配置 **`undo policy vpn-target`**，使 ASBR 能够正常接收、保存和传递跨域 VPNv4 路由。
+
+#### 3.2 为什么 AR4 和 AR5 只需要配置 MPLS
+
+MPLS 是一套基于标签实现报文转发的技术体系。LDP 则是 MPLS 技术体系中的一种控制平面协议，主要负责动态分配和交换标签映射信息，以及建立和维护 LDP LSP（标签交换路径）。在华为设备的接口视图下，**<font color="red">mpls 使能接口的 MPLS 基本能力，使其能够收发和转发 MPLS 标签报文</font>**，可以执行 Push、Pop、Swap 三种基本标签操作。mpls ldp 在 MPLS 的基础上，使能接口的 LDP 功能，**<font color="red">通过 LDP 动态交换标签映射信息，建立标签转发关系</font>**。
+
+MPLS 技术整体的结构（控制层面和数据层面关系）如下所示：
+
+<div align="center">
+    <img src="mpls_static/99.png" width="450"/>
+</div>
+
+可以将 MPLS 转发与传统 IP 转发进行类比，在传统 IP 网络中，路由器并不是必须运行 OSPF 才能转发 IP 报文，只要通过其他方式建立了有效的 IP 转发表即可。MPLS 同样如此，**<font color="red">只要设备具备 MPLS 基本能力，并且具有有效的标签转发表项，就可以进行标签转发</font>**，而不一定需要运行 LDP。
+
+例如，假设 AR4 存在以下标签转发表项，当 AR4 收到标签为 2004 的报文时，根据标签转发表将其替换为 2005，并通过 **`GE0/0/1`** 接口发送给 AR5。这一转发过程并不要求标签转发表项必须由 LDP 建立，也可以根据 MP-BGP 通告的路由及标签信息建立。
+
+```java{.line-numbers}
+In Label   Out Label    Next Hop     Out Interface
+2004	    2005        10.1.45.5	  GE0/0/1
+```
+
+在 Option B 中，AR4 和 AR5 通过 MP-eBGP 直接交换携带 MPLS 标签的 VPNv4 路由，因此不需要再通过 LDP 获取。在 AS 234 内部，AR2 从 AR4 学习到的 VPNv4 路由，其 BGP 下一跳为 AR4，但实际物理下一跳为 AR3。由于 AR3 是普通 P 路由器，不具备 AR4 为业务标签 2004 建立的转发关系，因此 AR2 不能直接将仅携带该业务标签的报文发送给 AR3。
+
+为了解决这个问题，需要通过 LDP 建立从 AR2 到 AR4 的公网 LSP。AR2 在压入业务标签之后，再压入一层公网标签，使 AR3 能够根据外层公网标签将报文转发至 AR4，而无须识别内层业务标签。
+
+但是，AR4 和 AR5 之间的情况不同。AR5 的接口地址 **`10.1.45.5`** 属于 AR4 的直连网段，并且 AR5 本身就是业务标签的分配者，能够直接识别和处理业务标签。因此，AR4 只需要执行业务标签的 SWAP 操作，再通过 **`GE0/0/1`** 接口将 MPLS 报文发送给 AR5，无须额外封装公网标签。
+
+### 4.控制层面
+
+#### 4.1 公网标签的传递
+
+在 Option B 中，分别在两个 AS 内部建立独立的公网 LSP，即 **`AR2(Ingress)—AR3—AR4(Egress)`**  和 **`AR5(Ingress)—AR6—AR7(Egress)`**。
+
+对于 AS 234 中的公网标签分配，AR4 作为 **`FEC 10.1.4.4/32`** 对应的 Egress LSR，向 AR3 通告隐式空标签 3。AR3 根据 OSPF 路由确定到达 **`10.1.4.4/32`** 的下一跳为 **`10.1.34.4`**，并为该 FEC 分配本地标签 1025，通过 LDP 将该标签通告给 AR2。AR2 确定到达该 FEC 的下一跳为 AR3，即 **`10.1.23.3`**，因此将 AR3 通告的标签 1025 作为该 LSP 的出标签。
+
+```java{.line-numbers}
+<AR4>display mpls lsp | include 10.1.4.4
+-------------------------------------------------------------------------------
+                 LSP Information: LDP LSP
+-------------------------------------------------------------------------------
+10.1.4.4/32        3/NULL        -/-
+<AR3>display mpls lsp | include 10.1.4.4
+-------------------------------------------------------------------------------
+                 LSP Information: LDP LSP
+-------------------------------------------------------------------------------
+10.1.4.4/32        NULL/3        -/GE0/0/1
+10.1.4.4/32        1025/3        -/GE0/0/1
+<AR2>display mpls lsp | include 10.1.4.4
+-------------------------------------------------------------------------------
+                 LSP Information: LDP LSP
+-------------------------------------------------------------------------------
+10.1.4.4/32        NULL/1025     -/GE0/0/1
+10.1.4.4/32        1025/1025     -/GE0/0/1
+```
+
+对于 AS 567 中的公网标签分配，AR7 作为 **`FEC 10.1.7.7/32`** 对应的 Egress LSR，向 AR6 通告隐式空标签 3。AR6 为该 FEC 分配本地标签 1025，并通过 LDP 向 AR5 通告。AR5 确定到达 **`10.1.7.7/32`** 的下一跳为 AR6，即 **`10.1.56.6`**，因此使用 1025 作为该 LSP 的出标签。
+
+```java{.line-numbers}
+<AR7>display mpls lsp | include 10.1.7.7
+-------------------------------------------------------------------------------
+                 LSP Information: LDP LSP
+-------------------------------------------------------------------------------
+10.1.7.7/32        3/NULL        -/-
+<AR6>display mpls lsp | include 10.1.7.7
+-------------------------------------------------------------------------------
+                 LSP Information: LDP LSP
+-------------------------------------------------------------------------------
+10.1.7.7/32        NULL/3        -/GE0/0/1
+10.1.7.7/32        1025/3        -/GE0/0/1
+<AR5>display mpls lsp | include 10.1.7.7
+-------------------------------------------------------------------------------
+                 LSP Information: LDP LSP
+-------------------------------------------------------------------------------
+10.1.7.7/32        NULL/1025     -/GE0/0/1
+10.1.7.7/32        1025/1025     -/GE0/0/1
+```
+
+由于 AR4 和 AR5 直接相连，并且通过 MP-eBGP 交换携带业务标签（或者说私网标签）的 VPNv4 路由，**<font color="red">因此两台设备之间不需要通过 LDP 建立额外的公网 LSP</font>**。
+
+#### 4.2 私网标签的传递
+
+首先，AR8 通过 OSPF 2 进程发布其 Loopback0 接口的 **`10.1.8.8/32`** 路由。由于 AR7 的 **`GE0/0/1`** 接口绑定了 VPN 实例 vpna，并且运行了与 vpna 关联的 OSPF 2 进程，因此 **AR7 通过 OSPF 协议学习到的路由（在 OSPF 路由表中）**，经过路由优选后进入 vpna IP 路由表，其下一跳为 **`10.1.78.8`**。
+
+```java{.line-numbers}
+<AR7>display ospf 2 routing 
+	 OSPF Process 2 with Router ID 10.1.7.7
+		  Routing Tables 
+ Routing for Network 
+ Destination        Cost  Type       NextHop         AdvRouter       Area
+ 10.1.78.0/24       1     Transit    10.1.78.7       10.1.7.7        0.0.0.0
+ 10.1.8.8/32        1     Stub       10.1.78.8       10.1.8.8        0.0.0.0
+ Total Nets: 2  
+ Intra Area: 2  Inter Area: 0  ASE: 0  NSSA: 0 
+<AR7>display ip routing-table vpn-instance vpna 10.1.8.8
+Route Flags: R - relay, D - download to fib
+------------------------------------------------------------------------------
+Routing Table : vpna
+Summary Count : 1
+Destination/Mask    Proto   Pre  Cost      Flags NextHop         Interface
+       10.1.8.8/32  OSPF    10   1           D   10.1.78.8       GigabitEthernet0/0/1
+```
+
+接着，AR7 通过 **`import-route ospf 2`** 命令，将该 OSPF 路由从 vpna ip 路由表引入 vpna 实例 BGP IPv4 路由表。由于 AR7 与 AR5 之间建立了 MP-iBGP VPNv4 邻居关系，因此 AR7 在向 AR5 发布该路由时，将普通 IPv4 路由转换为 VPNv4 路由。在此过程中，AR7 为该路由添加 vpna 对应的 **`RD 567:7`**，附加 **`Export RT 234:234`**，并分配私网标签 1027，同时将 BGP Next Hop 设置为 **`10.1.7.7`**。
+
+```java{.line-numbers}
+<AR5>display bgp vpnv4 all routing-table 10.1.8.8
+ BGP local router ID : 10.1.5.5
+ Local AS number : 567
+
+ Total routes of Route Distinguisher(567:7): 1
+ BGP routing table entry information of 10.1.8.8/32:
+ Label information (Received/Applied): 1027/1029
+ From: 10.1.7.7 (10.1.7.7)
+ Route Duration: 02h29m02s  
+ Relay IP Nexthop: 10.1.56.6
+ Relay IP Out-Interface: GigabitEthernet0/0/1
+ Relay Tunnel Out-Interface: GigabitEthernet0/0/1
+ Relay token: 0x4
+ Original nexthop: 10.1.7.7
+ Qos information : 0x0
+ Ext-Community:RT <234 : 234>, OSPF DOMAIN ID <0.0.0.0 : 0>, OSPF RT <0.0.0.0 : 1 : 0>, OSPF ROUTER ID <10.1.7.7 : 0>
+ AS-path Nil, origin incomplete, MED 2, localpref 100, pref-val 0, valid, internal, best, select, pre 255, IGP cost 2
+ Advertised to such 1 peers:
+    10.1.45.4
+```
+
+AR5 收到 AR7 通告的 VPNv4 路由之后，由于配置了 **`undo policy vpn-target`** 命令，因此即使 AR5 没有创建 VPN 实例，也可以接收并保存该 VPNv4 路由。AR5 根据 BGP Next Hop **`10.1.7.7`** 进行路由迭代，获得实际下一跳 **`10.1.56.6`**，并执行 MPLS 迭代到由 MPLS LDP 建立的公网 LSP，获得公网出标签 1025。
+
+由于 AR5 与 AR4 之间建立了 MP-eBGP VPNv4 邻居关系，因此 AR5 可以直接将从 AR7 学习到的 VPNv4 路由通告给 AR4。AR5 在向 AR4 通告该路由时，将 BGP Next Hop 修改为 **`10.1.45.5`**，并为该 VPNv4 路由分配新的私网标签 1029，同时在本地建立标签 1029 与从 AR7 学习到的标签 1027 之间的转发关系。
+
+```java{.line-numbers}
+<AR4>display bgp vpnv4 all routing-table 10.1.8.8 
+ BGP local router ID : 10.1.4.4
+ Local AS number : 234
+
+ Total routes of Route Distinguisher(567:7): 1
+ BGP routing table entry information of 10.1.8.8/32:
+ Label information (Received/Applied): 1029/1029
+ From: 10.1.45.5 (10.1.5.5)
+ Route Duration: 02h34m42s  
+ Relay Tunnel Out-Interface: GigabitEthernet0/0/1
+ Relay token: 0x1
+ Original nexthop: 10.1.45.5
+ Qos information : 0x0
+ Ext-Community:RT <234 : 234>, OSPF DOMAIN ID <0.0.0.0 : 0>, OSPF RT <0.0.0.0 : 1 : 0>, OSPF ROUTER ID <10.1.7.7 : 0>
+ AS-path 567, origin incomplete, pref-val 0, valid, external, best, select, pre 255
+ Advertised to such 1 peers:
+    10.1.2.2
+<AR5>display mpls lsp | include 10.1.8.8
+-------------------------------------------------------------------------------
+                 LSP Information: L3VPN  LSP
+-------------------------------------------------------------------------------
+10.1.8.8/32        1029/1027     -/-                            ASBR LSP
+```
+
+在这个过程中，VPNv4 路由的 **`RD 567:7`**、**`RT 234:234`** 以及 OSPF 相关扩展团体属性均保持不变，主要发生变化的是 BGP Next Hop、业务标签以及 **`AS_PATH`** 等 BGP 路径属性。
+
+AR4 收到该 VPNv4 路由后，同样通过 **`undo policy vpn-target`** 取消 RT 接收过滤，将该路由保存在 BGP VPNv4 路由表中。由于 AR4 与 AR2 之间建立了 MP-iBGP VPNv4 邻居关系，因此 AR4 将从 AR5 学习到的 VPNv4 路由继续通告给 AR2。在通告过程中，AR4 将 BGP Next Hop 修改为 **`10.1.4.4`**，并为该 VPNv4 路由分配私网标签 1029。
+
+```java{.line-numbers}
+<AR2>display bgp vpnv4 all routing-table 10.1.8.8
+ BGP local router ID : 10.1.23.2
+ Local AS number : 234
+
+ Total routes of Route Distinguisher(567:7): 1
+ BGP routing table entry information of 10.1.8.8/32:
+ Label information (Received/Applied): 1029/NULL
+ From: 10.1.4.4 (10.1.4.4)
+ Route Duration: 02h45m07s  
+ Relay IP Nexthop: 10.1.23.3
+ Relay IP Out-Interface: GigabitEthernet0/0/1
+ Relay Tunnel Out-Interface: GigabitEthernet0/0/1
+ Relay token: 0x3
+ Original nexthop: 10.1.4.4
+ Qos information : 0x0
+ Ext-Community:RT <234 : 234>, OSPF DOMAIN ID <0.0.0.0 : 0>,  OSPF RT <0.0.0.0 : 1 : 0>, OSPF ROUTER ID <10.1.7.7 : 0>
+ AS-path 567, origin incomplete, localpref 100, pref-val 0, valid, internal, best, select, pre 255, IGP cost 2
+ Not advertised to any peer yet
+```
+
+由于 AR4 不需要进行 VPNv4 路由与普通 IPv4 路由之间的转换，因此该路由仍然使用 AR7 最初添加的 **`RD 567:7`** 和 **`RT 234:234`**。
+
+AR2 收到 AR4 通告的 VPNv4 路由之后，根据该路由携带的 **`RT 234:234`** 与本地 vpna 的 Import RT 进行匹配。匹配成功后，该路由被导入 AR2 的 vpna BGP IPv4 路由表。接着，AR2 根据 BGP Next Hop **`10.1.4.4`** 进行公网 IP 路由及隧道迭代，获得实际下一跳 **`10.1.23.3`**、公网出标签 1025。随后该路由进入 AR2 的 vpna IP 路由表。
+
+```java{.line-numbers}
+<AR2>display ip routing-table vpn-instance vpna 10.1.8.8
+Route Flags: R - relay, D - download to fib
+------------------------------------------------------------------------------
+Routing Table : vpna
+Summary Count : 1
+Destination/Mask    Proto   Pre  Cost      Flags NextHop         Interface
+       10.1.8.8/32  IBGP    255  0          RD   10.1.4.4        GigabitEthernet0/0/1
+```
+
+最后，AR2 通过 **`import-route bgp`** 命令，将 vpna 中优选的 BGP 路由 **`10.1.8.8/32`** 重新引入 OSPF。最终，AR1 通过 OSPF 学习到 **`10.1.8.8/32`** 路由，并将其安装到公网 IP 路由表中，下一跳为 AR2 的接口地址 **`10.1.12.2`**，出接口为 **`GE0/0/0`**。
+
+```java{.line-numbers}
+<AR2>display ospf 2 lsdb summary 10.1.8.8
+	 OSPF Process 2 with Router ID 10.1.2.2
+		         Area: 0.0.0.0
+		 Link State Database 
+  Type      : Sum-Net
+  Ls id     : 10.1.8.8
+  Adv rtr   : 10.1.2.2  
+  Ls age    : 1640 
+  Len       : 28 
+  Options   :  E  DN  
+  seq#      : 80000006 
+  chksum    : 0x307c
+  Net mask  : 255.255.255.255
+  Tos 0  metric: 1
+  Priority  : Low
+```
+
+控制层面的具体流程如下所示：
+
+<div align="center">
+    <img src="mpls_static/100.png" width="550"/>
+</div>
+
+### 5.数据层面
+
+接下来分析 CE1（AR1）使用地址 **`10.1.1.1`** 访问 CE2（AR8）的 Loopback0 接口地址 **`10.1.8.8`** 时，整个业务报文的转发过程。
+
+由于 Option B 在两个 ASBR 之间通过 MP-eBGP 交换携带私网标签的 VPNv4 路由，因此整个数据转发过程可以划分为三个部分：**<font color="red">AS 234 内部的双层 MPLS 标签转发、AR4 与 AR5 之间的单层 MPLS 标签转发，以及 AS 567 内部的双层 MPLS 标签转发</font>**。
+
+首先，AR1 生成 ICMP 报文，源 IP 地址为 **`10.1.1.1`**，目的 IP 地址为 **`10.1.8.8`**。AR1 根据目的 IP 地址查询本地 FIB 表，匹配到通过 OSPF 学习到的 **`10.1.8.8/32`** 路由，其下一跳为 **`10.1.12.2`**，通过 **`GE0/0/0`** 接口将 IPv4 报文发送给 AR2。
+
+```java{.line-numbers}
+<AR1>display fib 10.1.8.8
+  Route Entry Count: 1
+Destination/Mask   Nexthop         Flag  TimeStamp     Interface      TunnelID
+10.1.8.8/32        10.1.12.2       DGHU  t[360]        GE0/0/0        0x0
+<AR1>display ip routing-table 10.1.8.8
+Route Flags: R - relay, D - download to fib
+------------------------------------------------------------------------------
+Routing Table : Public
+Summary Count : 1
+Destination/Mask    Proto   Pre  Cost      Flags NextHop         Interface
+       10.1.8.8/32  OSPF    10   2           D   10.1.12.2       GigabitEthernet0/0/0
+```
+
+AR2 从 **`GE0/0/0`** 接口收到 AR1 发送的报文。由于该接口绑定了 VPN 实例 vpna，因此 AR2 根据报文的目的 IP 地址查询 vpna FIB 表。在控制层面，AR2 已经通过 MP-iBGP 获得 AR4 分配的私网标签 1029，并根据 BGP Next Hop **`10.1.4.4`** 完成公网路由及隧道迭代，获得到达 AR4 所需的公网标签 1025。因此，AR2 首先压入私网标签 1029，再压入公网标签 1025，形成携带两层 MPLS 标签的报文，并发送给 AR3。
+
+```java{.line-numbers}
+<AR2>display fib vpn-instance vpna 10.1.8.8
+  Route Entry Count: 1
+Destination/Mask   Nexthop         Flag  TimeStamp     Interface      TunnelID
+10.1.8.8/32        10.1.23.3       DGHU  t[356]        GE0/0/1        0x3
+<AR2>display tunnel-info tunnel-id 0x3
+Tunnel ID:                    0x3
+Tunnel Token:                 3
+Type:                         lsp
+Destination:                  10.1.4.4
+Out Slot:                     0
+Instance ID:                  0
+Out Interface:                GigabitEthernet0/0/1
+Out Label:                    1025
+Next Hop:                     10.1.23.3
+Lsp Index:                    6147
+```
+
+AR3 收到 AR2 发送的 MPLS 报文之后，根据报文最外层的公网标签 1025 查询本地 MPLS 转发表。由于该表项的出标签为隐式空标签 3，因此 AR3 执行 PHP 操作，将报文最外层的公网标签 1025 弹出，并保留内层的私网标签 1029，随后将报文发送给 AR4。
+
+```java{.line-numbers}
+<AR3>display mpls lsp | include 10.1.4.4
+-------------------------------------------------------------------------------
+                 LSP Information: LDP LSP
+-------------------------------------------------------------------------------
+10.1.4.4/32        NULL/3        -/GE0/0/1
+10.1.4.4/32        1025/3        -/GE0/0/1
+```
+
+AR4 收到 AR3 发送的 MPLS 报文，此时报文仅携带一层私网标签 1029。与 Option A 不同，Option B 中 AR4 直接根据标签 1029 查询本地 MPLS 标签转发表。然后 AR4 执行私网标签的 Swap 操作，无须额外封装公网标签（AR4 和 AR5 直连），直接通过 **`GE0/0/1`** 接口将 MPLS 报文发送给 AR5。
+
+```java{.line-numbers}
+<AR4>display mpls lsp | include 10.1.8.8
+-------------------------------------------------------------------------------
+                 LSP Information: L3VPN  LSP
+-------------------------------------------------------------------------------
+10.1.8.8/32        1029/1029     -/-                            ASBR LSP
+```
+
+AR5 收到 AR4 发送的 MPLS 报文之后，根据私网标签 1029 查询 MPLS 转发表。同时，AR5 根据 BGP Next Hop **`10.1.7.7`** 完成公网路由及隧道迭代，获得到达 AR7 的公网标签 1025。因此，AR5 首先将私网标签 1029 替换为 1027，再压入一层公网标签 1025，随后将报文发送给 AR6。
+
+```java{.line-numbers}
+<AR5>display mpls lsp | include 10.1.8.
+-------------------------------------------------------------------------------
+                 LSP Information: L3VPN  LSP
+-------------------------------------------------------------------------------
+10.1.8.8/32        1029/1027     -/-                            ASBR LSP
+```
+
+AR6 收到 AR5 发送的 MPLS 报文之后，根据报文公网标签 1025 查询 MPLS 转发表。由于对应的出标签为隐式空标签 3，因此 AR6 执行 PHP 操作，将报文最外层的公网标签 1025 弹出，并保留内层的私网标签 1027，随后将报文发送给 AR7。
+
+```java{.line-numbers}
+<AR6>display mpls lsp | include 10.1.7.7
+-------------------------------------------------------------------------------
+                 LSP Information: LDP LSP
+-------------------------------------------------------------------------------
+10.1.7.7/32        NULL/3        -/GE0/0/1
+10.1.7.7/32        1025/3        -/GE0/0/1
+```
+
+AR7 收到 AR6 发送的 MPLS 报文，此时报文仅携带一层私网标签 1027，AR7 根据该标签查询 MPLS 转发表，弹出私网标签 1027，并依据该标签关联的 VPN 转发信息，将恢复后的普通 IPv4 报文通过 **`GE0/0/1`** 接口发送给 AR8。
+
+```java{.line-numbers}
+<AR7>display mpls lsp | include 10.1.8.8
+-------------------------------------------------------------------------------
+                 LSP Information: BGP  LSP
+-------------------------------------------------------------------------------
+10.1.8.8/32        1027/NULL     -/-                            vpna
+```
+
+数据层面的流程如下所示：
+
+<div align="center">
+    <img src="mpls_static/101.png" width="450"/>
+</div>
